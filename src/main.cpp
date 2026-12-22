@@ -10085,8 +10085,11 @@ finally {
         return objectId == 1704 || objectId == 1751;
     }
 
-    int alignOrb(PlayLayer* gameLayer, PlayerObject* player1, PlayerObject* player2, bool isDual, int horizonTicks, int releaseAfterTicks, int learnedDelay, int* landingTick) {
-        int searchWindowTicks = st(std::clamp(state.orbWindowTicks, 1, 64));
+    int alignOrb(PlayLayer* gameLayer, PlayerObject* player1, PlayerObject* player2, bool isDual, int horizonTicks, int releaseAfterTicks, int stageCapTicks, int* landingTick) {
+        // the orb search may never delay a press further than the active stage allows
+        int const capTicks = stageCapTicks > 0 ? stageCapTicks : st(64);
+        int searchWindowTicks = std::min(st(std::clamp(state.orbWindowTicks, 1, 64)), capTicks);
+        int const learnedDelay = 0;
         int foundTick = 0;
         SimEnd simulationEnd;
         state.orbClickEnabled = false;
@@ -10114,10 +10117,11 @@ finally {
         int currentResult = simulate(gameLayer, player1, player2, isDual, 0, true, horizonTicks, releaseAfterTicks, horizonTicks, &simulationEnd);
         RingObject* currentRing = state.pressOrbRingObject;
         bool currentUsesOrb = currentRing != nullptr;
-        int maxDelayTicks = searchWindowTicks + st(4);
+        int maxDelayTicks = std::min(searchWindowTicks + st(4), capTicks);
 
         constexpr float CLOSE_DISTANCE_FRACTION = 0.60f;
         ProbeOrb* targetProbe = nullptr;
+        ProbeOrb* secondProbe = nullptr;
         float targetDistanceSquared = 0.f;
         int targetCloseTick = -1;
         if (!currentUsesOrb) {
@@ -10140,9 +10144,13 @@ finally {
                     }
                 }
                 if (!targetProbe || candidateProbe.closeDistanceSquared < targetDistanceSquared) {
+                    secondProbe = targetProbe;
                     targetProbe = &candidateProbe;
                     targetDistanceSquared = candidateProbe.closeDistanceSquared;
                     targetCloseTick = candidateProbe.closeSampleTick;
+                }
+                else if (!secondProbe || candidateProbe.closeDistanceSquared < secondProbe->closeDistanceSquared) {
+                    secondProbe = &candidateProbe;
                 }
             }
         }
@@ -10186,16 +10194,24 @@ finally {
             }
         }
         else if (!currentUsesOrb && targetProbe && targetCloseTick >= 0 && targetCloseTick <= searchWindowTicks) {
-
+          ProbeOrb* nearCandidates[2] = { targetProbe, state.tryBothOrbCandidates ? secondProbe : nullptr };
+          for (ProbeOrb* nearProbe : nearCandidates) {
+            if (!nearProbe || foundTick > 0) {
+                break;
+            }
+            int const nearCloseTick = nearProbe->closeSampleTick;
+            if (nearCloseTick < 0 || nearCloseTick > searchWindowTicks) {
+                continue;
+            }
             int nearBestResult = -1;
-            int nearLow = std::max(1, targetCloseTick);
-            int nearHigh = std::min(targetCloseTick + st(4), maxDelayTicks);
+            int nearLow = std::max(1, nearCloseTick);
+            int nearHigh = std::min(nearCloseTick + st(4), maxDelayTicks);
             for (int nearDelay = nearLow; nearDelay <= nearHigh; ++nearDelay) {
                 if (clickMs() > state.budgetMilliseconds) {
                     break;
                 }
                 int nearResult = simulate(gameLayer, player1, player2, isDual, nearDelay, true, horizonTicks, releaseAfterTicks, horizonTicks, &simulationEnd);
-                bool isNearOrbUsed = state.pressOrbRingObject == targetProbe->ringObject;
+                bool isNearOrbUsed = state.pressOrbRingObject == nearProbe->ringObject;
                 if (state.explainEnabled) {
                     traceText += fmt::format(" +{}:{}{}", nearDelay, nearResult, isNearOrbUsed ? "o" : "-");
                 }
@@ -10215,15 +10231,23 @@ finally {
                 }
             }
             if (foundTick > 0) {
-                state.intendedOrbObject = targetProbe->ringObject;
+                targetProbe = nearProbe;
+                state.intendedOrbObject = nearProbe->ringObject;
             }
+          }
         }
 
+        // only remember a ring when the click really aims at it: the press already uses it,
+        // or the search above picked a delay for it. A nearby orb that nothing chose must not
+        // make the later verification reject an ordinary save that simply skips it.
         if (currentUsesOrb) {
             state.intendedOrbObject = currentRing;
         }
-        else if (targetProbe) {
+        else if (targetProbe && foundTick > 0) {
             state.intendedOrbObject = targetProbe->ringObject;
+        }
+        else {
+            state.intendedOrbObject = nullptr;
         }
         if (state.explainEnabled) {
             say("orb: closest {} ({}), press now {} -> {}t |{} => {}", targetProbe ? targetCloseTick : -1,
@@ -10275,6 +10299,10 @@ finally {
             }
             SimEnd trialSimulationEnd;
             int trialResult = simulateOrbs(gameLayer, player1, player2, isDual, delayTicks, true, horizonTicks, st(holdTicks), targetTick, &trialSimulationEnd);
+            if (trialSimulationEnd == SimEnd::StopSearch) {
+                *simulationEnd = SimEnd::StopSearch;
+                break;
+            }
             if (trialResult > bestResult) {
                 bestResult = trialResult;
                 robotUsedHoldTicks = st(holdTicks);
@@ -10355,7 +10383,7 @@ finally {
             if (sameCrash(candidateDelay, candidateResult, baseDelay, sameCrashStreak)) {
                 return 0;
             }
-            if (std::chrono::duration<double, std::milli>(clock::now() - startTime).count() > budgetMilliseconds) {
+            if (std::chrono::duration<double, std::milli>(clock::now() - startTime).count() > budgetMilliseconds || clickMs() > state.budgetMilliseconds) {
                 if (!isQuiet) {
                     say("prediction budget hit at +{} ticks", candidateDelay);
                 }
@@ -10438,7 +10466,6 @@ finally {
         int* landingTick) {
         isMarginUsed = false;
         using clock = std::chrono::steady_clock;
-        auto startTime = clock::now();
         int targetTick = std::min(horizonTicks, baseDelay + st(12));
         debugBestDelay = 0;
         debugBestResult = -1;
@@ -10464,7 +10491,7 @@ finally {
                 }
                 return candidateDelay;
             }
-            if (std::chrono::duration<double, std::milli>(clock::now() - startTime).count() > state.budgetMilliseconds) {
+            if (clickMs() > state.budgetMilliseconds) {
                 say("prediction budget hit at +{} ticks", candidateDelay);
                 return 0;
             }
@@ -10475,9 +10502,10 @@ finally {
     int searchDelay(PlayLayer* gameLayer, PlayerObject* player1, PlayerObject* player2, bool isDual, bool isDown, bool hasWave, int horizonTicks, int maxDelayTicks,
         int releaseAfterTicks, int baseDelay, int* landingTick, bool needsFullSearch = false) {
         using clock = std::chrono::steady_clock;
-        auto startTime = clock::now();
+        // measured from the click, not from this search: the baseline sim and the orb pass
+        // already spent part of the budget, and the click must not land later than it allows
         auto hasExceededBudget = [&] {
-            return std::chrono::duration<double, std::milli>(clock::now() - startTime).count() > state.budgetMilliseconds;
+            return clickMs() > state.budgetMilliseconds;
         };
 
         int targetTick = needsFullSearch ? horizonTicks : std::min(horizonTicks, baseDelay + st(12));
@@ -10625,7 +10653,9 @@ finally {
             isOrbUnderClick = true;
         }
 
-        if (isDown && isOrbUnderClick && state.queuedInputs.empty()) {
+        // with orb timing on, a press that already touches an orb still goes through
+        // prediction so alignOrb can retime it; a press that survives is sent raw anyway
+        if (isDown && isOrbUnderClick && state.queuedInputs.empty() && !(state.orbTimingEnabled && state.orbAlignEnabled && state.smartEnabled)) {
             state.ticksSinceInput = 0;
             state.hasAppliedInput = isDown;
             return false;
@@ -10726,7 +10756,7 @@ finally {
         bool isGrounded = player1->m_isOnGround && (!player2 || player2->m_isOnGround);
         if (isDown && !hasWave && !hasShip && state.orbAlignEnabled && state.smartEnabled && (!isGrounded || state.orbAlignToGround)) {
             int orbLandingTick = 0;
-            int candidateDelay = alignOrb(playLayer, player1, player2, isDual, horizonTicks, releaseAfterTicks, 0, &orbLandingTick);
+            int candidateDelay = alignOrb(playLayer, player1, player2, isDual, horizonTicks, releaseAfterTicks, maxDelayTicks, &orbLandingTick);
             if (candidateDelay > 0) {
                 say("orb {} +{}t ({:g}f) -> {}t", state.wasOrbTiming ? "timing" : "press", candidateDelay, candidateDelay * TICK_DURATION, orbLandingTick);
                 state.inputShiftTicks = candidateDelay;
